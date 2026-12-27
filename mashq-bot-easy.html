@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Mashq Bot</title>
+<style>button{padding:10px 14px;margin:0 6px 6px 0;font:inherit}</style></head><body>
+<button onclick="live()">My practice (since 27 Dec)</button><button onclick="past(30)">Test last 30 days</button><button onclick="past(90)">Test last 90 days</button>
+<p id="msg"></p><div id="out"></div>
+<script>
+const CFG = {
+  coins: ['BTCUSDT', 'ETHUSDT'],
+  strategies: ['dca', 'ema'],
+  tf: '1h',
+  cash: 1000,   // pretend USDT per bot
+  size: 100,    // USDT per buy
+  max: 5,       // max open buys
+  step: 2,      // DCA: buy again this % below last buy
+  stop: 10,     // stop-loss %, 0 = off
+  fee: 0.1      // % per trade
+};
+
+const ema = (a, n) => { let e = a[0]; return a.map(x => e = x * 2 / (n + 1) + e * (1 - 2 / (n + 1))); };
+function rsi(a, n = 14) {
+  let g = 0, l = 0;
+  return a.map((x, i) => {
+    if (!i) return 50;
+    const d = x - a[i - 1], w = Math.min(i, n);
+    g += (Math.max(d, 0) - g) / w; l += (Math.max(-d, 0) - l) / w;
+    return l ? 100 - 100 / (1 + g / l) : 100;
+  });
+}
+function bands(a, i, n = 20) {
+  const s = a.slice(i - n + 1, i + 1), m = s.reduce((x, y) => x + y) / n;
+  const sd = Math.sqrt(s.reduce((x, y) => x + (y - m) ** 2, 0) / n);
+  return { mid: m, low: m - 2 * sd, high: m + 2 * sd };
+}
+
+const worth = (lots, p) => lots.reduce((s, l) => s + l.qty * p * (1 - CFG.fee / 100), 0);
+const spent = lots => lots.reduce((s, l) => s + l.cost, 0);
+
+function step(b, strategy, data, alerts, name) {
+  const prices = data.map(d => d.p), r = rsi(prices), f = ema(prices, 9), s = ema(prices, 21);
+  const note = (side, x, pl) => {
+    b.trades.push({ t: x.t, side, p: x.p, pl });
+    b.trades = b.trades.slice(-100);
+    alerts.push(`${name}: ${side} at ${x.p}${pl === undefined ? '' : `, profit ${pl.toFixed(2)} USDT`}`);
+  };
+  const sell = (x, side) => {
+    const got = worth(b.lots, x.p), pl = got - spent(b.lots);
+    b.cash += got; b.lots = []; b.closed++; if (pl > 0) b.wins++;
+    note(side, x, pl);
+  };
+  const buy = x => {
+    if (b.lots.length >= CFG.max || b.cash < CFG.size) return;
+    b.cash -= CFG.size;
+    b.lots.push({ qty: CFG.size * (1 - CFG.fee / 100) / x.p, cost: CFG.size, p: x.p });
+    note('Buy', x);
+  };
+  data.forEach((x, i) => {
+    if (i < 30 || x.t <= b.lastT) return;
+    b.lastT = x.t;
+    const has = b.lots.length > 0, cost = spent(b.lots), profit = worth(b.lots, x.p) - cost;
+    if (has && CFG.stop && profit <= -cost * CFG.stop / 100) return sell(x, 'Stop-loss');
+    if (strategy === 'ema') {
+      if (has && f[i] < s[i] && profit > 0) sell(x, 'Sell');
+      else if (!has && f[i] > s[i] && f[i - 1] <= s[i - 1]) buy(x);
+    } else {
+      const band = bands(prices, i);
+      if (has && profit > 0 && (x.p >= band.high || (r[i] > 70 && x.p > band.mid))) sell(x, 'Sell');
+      else if (!has && x.p <= band.low && r[i] < 30) buy(x);
+      else if (has && x.p <= b.lots[b.lots.length - 1].p * (1 - CFG.step / 100)) buy(x);
+    }
+  });
+}
+
+function page(state) {
+  const rows = Object.entries(state).map(([name, b]) => {
+    const value = b.cash + worth(b.lots, b.lastP);
+    const bot = (value / CFG.cash - 1) * 100, hold = (b.lastP / b.startP - 1) * 100;
+    return `<tr><td>${name}</td><td>${value.toFixed(2)}</td><td>${bot.toFixed(2)}%</td><td>${hold.toFixed(2)}%</td><td>${b.closed}</td><td>${b.wins}</td><td>${b.lots.length}</td></tr>`;
+  }).join('');
+  const trades = Object.entries(state).flatMap(([n, b]) => b.trades.map(t => ({ ...t, n })))
+    .sort((a, b) => b.t - a.t).slice(0, 30)
+    .map(t => `<tr><td>${new Date(t.t).toISOString().slice(0, 16).replace('T', ' ')}</td><td>${t.n}</td><td>${t.side}</td><td>${t.p}</td><td>${t.pl === undefined ? '' : t.pl.toFixed(2)}</td></tr>`).join('');
+  return `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Mashq Bot</title>
+<style>:root{color-scheme:light dark}body{font:14px system-ui;margin:16px}div{overflow-x:auto}table{border-collapse:collapse}td,th{border-bottom:1px solid #8886;padding:6px 10px;text-align:left;white-space:nowrap}</style>
+<h1>Mashq Bot</h1><p>Paper trading only. "Just holding" is what you would get by buying once at the start (before fees).</p>
+<div><table><tr><th>Bot</th><th>Value</th><th>Bot result</th><th>Just holding</th><th>Closed</th><th>Wins</th><th>Open buys</th></tr>${rows || '<tr><td>Waiting for the first run</td></tr>'}</table></div>
+<h2>Trades (UTC)</h2><div><table>${trades || '<tr><td>No trades yet</td></tr>'}</table></div>`;
+}
+
+
+const HOUR = 3600000, START = Date.UTC(2026, 11, 27);
+async function load(symbol, from) {
+  let at = from - 200 * HOUR, out = [];
+  while (true) {
+    const r = await fetch(`https://data-api.binance.vision/api/v3/klines?symbol=${symbol}&interval=1h&limit=1000&startTime=${at}`);
+    if (!r.ok) throw new Error('price server answered ' + r.status);
+    const rows = await r.json();
+    out.push(...rows.filter(k => k[6] < Date.now()).map(k => ({ t: k[0], p: Number(k[4]) })));
+    if (rows.length < 1000) return out;
+    at = rows[rows.length - 1][0] + 1;
+  }
+}
+let latest = 0;
+async function show(from, label) {
+  const id = ++latest, box = document.getElementById('out'), msg = document.getElementById('msg');
+  box.innerHTML = ''; msg.textContent = 'Loading prices...';
+  try {
+    const state = {};
+    for (const coin of CFG.coins) {
+      const data = await load(coin, from), first = data.find(d => d.t >= from);
+      if (!first) continue;
+      for (const s of CFG.strategies) {
+        const b = { cash: CFG.cash, lots: [], trades: [], closed: 0, wins: 0, startP: first.p, lastT: from - 1, lastP: data[data.length - 1].p };
+        step(b, s, data, [], coin + ' ' + s);
+        state[coin + ' ' + s] = b;
+      }
+    }
+    if (id !== latest) return;
+    box.innerHTML = page(state);
+    msg.textContent = label + '. Updated ' + new Date().toLocaleString();
+  } catch (e) { if (id === latest) msg.textContent = 'Could not get prices: ' + e.message + '. Check the internet and try again.'; }
+}
+const live = () => show(START, 'Practice since 27 Dec 2026');
+const past = days => show(Date.now() - days * 24 * HOUR, 'Test on the last ' + days + ' days');
+live();
+</script></body></html>
